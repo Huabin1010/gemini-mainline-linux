@@ -86,6 +86,14 @@ static int mt_have_x[MAX_SLOTS], mt_have_y[MAX_SLOTS];
 static int mt_major[MAX_SLOTS];
 static int mt_z[MAX_SLOTS];
 static int mt_fresh[MAX_SLOTS];
+/*
+ * Set only by real ABS_MT_POSITION_* events. The incell panel emits
+ * phantom contacts with new tracking ids but no position events (the
+ * kernel drops them as duplicates of the stale slot position), and
+ * EVIOCGMTSLOTS then fills in that stale position, so mt_have_x/y
+ * alone cannot tell a ghost from a finger.
+ */
+static int mt_pos_evt[MAX_SLOTS];
 static int mt_nslots = MAX_SLOTS;
 static int mt_bind_slot = -1;
 static int slot_x, slot_y, slot_id = -1, down_x, down_y, dragging;
@@ -1914,6 +1922,7 @@ static void reset_touch(void)
 		mt_major[s] = 0;
 		mt_z[s] = 0;
 		mt_fresh[s] = 0;
+		mt_pos_evt[s] = 0;
 	}
 	mt_bind_slot = -1;
 }
@@ -3540,6 +3549,7 @@ static void mt_note_pos(int s, int yaxis, int value)
 	}
 	mt_got_pos = 1;
 	mt_fresh[s]++;
+	mt_pos_evt[s] = 1;
 }
 
 static void mt_tracking(int s, int value)
@@ -3630,8 +3640,10 @@ static void mt_clear_fresh(void)
 {
 	int s;
 
-	for (s = 0; s < MAX_SLOTS; s++)
+	for (s = 0; s < MAX_SLOTS; s++) {
 		mt_fresh[s] = 0;
+		mt_pos_evt[s] = 0;
+	}
 }
 
 static int mt_finger(int idx)
@@ -3661,6 +3673,37 @@ static int mt_finger(int idx)
 	return hit;
 }
 
+/*
+ * Seen on gemini: the incell panel reports a blob at the right edge
+ * (x=1057..1069) with major ~89 while nobody touches it, and contacts
+ * whose only "position" is the stale one EVIOCGMTSLOTS fills in. A
+ * fingertip is far smaller, not glued to the bezel, and always sends
+ * ABS_MT_POSITION_* when it lands.
+ */
+static int mt_ghost(int idx, int s)
+{
+	int edge = (abs_max_x[idx] - abs_min_x[idx]) / 32;
+
+	return !mt_pos_evt[s] ||
+	       mt_x[s] <= abs_min_x[idx] + edge ||
+	       mt_x[s] >= abs_max_x[idx] - edge ||
+	       mt_major[s] > 40;
+}
+
+static void log_ghost(int s, const char *what)
+{
+	static uint64_t t_log;
+	uint64_t now = nsec_now();
+	char why[160];
+
+	if (now - t_log < 10000000000ull)
+		return;
+	t_log = now;
+	snprintf(why, sizeof(why), "%s: x=%d y=%d maj=%d pos=%d", what,
+		 mt_x[s], mt_y[s], mt_major[s], mt_pos_evt[s]);
+	logmsg(why);
+}
+
 static void mt_bind_primary(int idx)
 {
 	int s = -1;
@@ -3671,6 +3714,11 @@ static void mt_bind_primary(int idx)
 			s = -1;
 	} else {
 		s = mt_finger(idx);
+		if (s >= 0 && mt_ghost(idx, s)) {
+			if (mt_pos_evt[s])
+				log_ghost(s, "touch rejected");
+			s = -1;
+		}
 	}
 	if (s < 0) {
 		slot_id = -1;
@@ -3723,6 +3771,8 @@ static void handle_ev(int idx, uint16_t type, uint16_t code, int32_t value)
 		     (t_unblank && now - t_unblank < 1500000000ull)))
 			return;
 		t_power_key = now;
+		if (screen_off)
+			logmsg("wake: power key");
 		set_screen(screen_off);
 		return;
 	}
@@ -3739,8 +3789,6 @@ static void handle_ev(int idx, uint16_t type, uint16_t code, int32_t value)
 			ghost_syn++;
 		return;
 	}
-	if (!screen_off)
-		note_user();
 	if (screen_off) {
 		/*
 		 * PHY/0x11 resume injects incell SYN noise. Ignore it
@@ -3768,9 +3816,25 @@ static void handle_ev(int idx, uint16_t type, uint16_t code, int32_t value)
 				mt_major[mt_cur] = value;
 		}
 		if (type == EV_SYN) {
+			int hit;
+
 			mt_sync_from_kernel(pfds[idx].fd);
-			if (mt_finger(idx) >= 0)
+			hit = mt_finger(idx);
+			if (hit >= 0 && mt_ghost(idx, hit)) {
+				if (mt_pos_evt[hit])
+					log_ghost(hit, "wake rejected");
+				hit = -1;
+			}
+			if (hit >= 0) {
+				char why[160];
+
+				snprintf(why, sizeof(why),
+					 "wake: touch slot=%d id=%d x=%d y=%d z=%d maj=%d raw=%d",
+					 hit, mt_id[hit], mt_x[hit], mt_y[hit],
+					 mt_z[hit], mt_major[hit], mt_nraw);
+				logmsg(why);
 				set_screen(1);
+			}
 			mt_clear_fresh();
 		}
 		return;
@@ -3809,6 +3873,7 @@ static void handle_ev(int idx, uint16_t type, uint16_t code, int32_t value)
 		if (has_mt[idx])
 			return;
 		if (value == 1) {
+			note_user();
 			slot_id = 1;
 			dragging = 0;
 			dragging_bl = 0;
@@ -3863,6 +3928,8 @@ static void handle_ev(int idx, uint16_t type, uint16_t code, int32_t value)
 		mt_clear_fresh();
 		return;
 	}
+	/* Only a contact that survived mt_ghost() keeps the screen awake. */
+	note_user();
 
 	if (!contact_armed) {
 		down_x = slot_x;
